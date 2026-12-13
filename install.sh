@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 
-# This script can run from a curl one-liner, will clone the rest of
-# the repo into a proper location
+# Prefer the local checkout. A standalone installer can clone the repository.
 
 # Settings
-GITHUB_USERNAME="vanderoost"
+GITHUB_USERNAME="mcslll"
 BOOTSTRAP_REPO_NAME="bootstrap"
 
-GIT_NAME="Richard van der Oost"
-GIT_EMAIL="richard@vanderoost.com"
+GIT_NAME="mcslll"
+GIT_EMAIL="114303595+mcslll@users.noreply.github.com"
 
 USE_SSH=1
 SSH_DIR="$HOME/.ssh"
@@ -17,6 +16,12 @@ ALLOWED_SIGNERS_FILE="$SSH_DIR/allowed_signers"
 GH_KEY_SCOPES="admin:public_key,admin:ssh_signing_key"
 GIT_DIR="$HOME/git"
 BOOTSTRAP_DIR="$GIT_DIR/$BOOTSTRAP_REPO_NAME"
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "$SCRIPT_DIR/Brewfile" ]; then
+        BOOTSTRAP_DIR="$SCRIPT_DIR"
+    fi
+fi
 SUDOERS_FILE="/etc/sudoers.d/bootstrap-nopasswd"
 
 set -eu
@@ -86,11 +91,11 @@ release_privileges() {
         sudo -n rm -f "$SUDOERS_FILE" 2> /dev/null \
             || echo "WARNING: please remove $SUDOERS_FILE by hand" >&2
     fi
-    [ -n "$SUDO_KEEPALIVE_PID" ] && kill "$SUDO_KEEPALIVE_PID" 2> /dev/null
-    [ -n "$CAFFEINATE_PID" ] && kill "$CAFFEINATE_PID" 2> /dev/null
+    [ -n "$SUDO_KEEPALIVE_PID" ] && kill "$SUDO_KEEPALIVE_PID" 2> /dev/null || true
+    SUDO_KEEPALIVE_PID=""
     return 0
 }
-trap release_privileges EXIT
+trap 'release_privileges; if [ -n "$CAFFEINATE_PID" ]; then kill "$CAFFEINATE_PID" 2> /dev/null || true; fi' EXIT
 trap 'exit 1' INT TERM
 
 if [ -f "$SUDOERS_FILE" ]; then
@@ -146,6 +151,9 @@ else
 fi
 eval "$(/opt/homebrew/bin/brew shellenv)"
 
+# Do not hold passwordless sudo while waiting for browser authorization.
+release_privileges
+
 green_echo "UPDATE HOMEBREW"
 brew update
 brew upgrade --yes
@@ -159,6 +167,7 @@ else
 fi
 
 mkdir -p "$SSH_DIR"
+chmod 700 "$SSH_DIR"
 
 green_echo "CHECKING SSH KEY PAIR"
 if [ ! -f "$SSH_KEY_FILE" ]; then
@@ -178,6 +187,10 @@ else
     echo "All good"
 fi
 
+if [ "$(gh api user --jq .login)" != "$GITHUB_USERNAME" ]; then
+    abort "Switch GitHub CLI to $GITHUB_USERNAME before registering SSH keys."
+fi
+
 green_echo "CHECKING GITHUB SSH HOST KEYS"
 if ! ssh-keygen -F "github.com" -f "$SSH_DIR/known_hosts" &> /dev/null; then
     echo "Adding GitHub's host keys to $SSH_DIR/known_hosts"
@@ -189,7 +202,7 @@ fi
 
 green_echo "CHECKING GITHUB SSH ACCESS"
 if ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$SSH_KEY_FILE" \
-    -T git@github.com 2>&1 | grep -q 'success'; then
+    -T git@github.com 2>&1 | grep -Fq "Hi $GITHUB_USERNAME!"; then
     echo "All good"
 else
     echo "Registering this machine's public key with GitHub"
@@ -208,7 +221,7 @@ else
     gh auth refresh --hostname github.com --remove-scopes "$GH_KEY_SCOPES"
 
     ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$SSH_KEY_FILE" \
-        -T git@github.com 2>&1 | grep -q 'success' \
+        -T git@github.com 2>&1 | grep -Fq "Hi $GITHUB_USERNAME!" \
         || abort "SSH access to github.com is still not working."
 fi
 
@@ -228,24 +241,14 @@ if ! grep -qxF "$SIGNER_LINE" "$ALLOWED_SIGNERS_FILE" 2> /dev/null; then
 fi
 echo "All good"
 
-green_echo "ENSURE BOOTSTRAP REPOSITORY IS PULLED AND UPDATED"
+green_echo "CHECK BOOTSTRAP REPOSITORY"
 mkdir -p "$GIT_DIR"
-if [ -d "$BOOTSTRAP_DIR" ]
-then
-	echo "Refreshing the Bootstrap repository"
-	cd "$BOOTSTRAP_DIR"
-	git pull
-	cd "$HOME"
-else
-	echo "Cloning the entire Bootstrap repository"
-	cd "$GIT_DIR"
-	git clone "git@github.com:$GITHUB_USERNAME/$BOOTSTRAP_REPO_NAME"
-	cd "$HOME"
+if [ ! -d "$BOOTSTRAP_DIR" ]; then
+    git clone "git@github.com:$GITHUB_USERNAME/$BOOTSTRAP_REPO_NAME.git" "$BOOTSTRAP_DIR"
 fi
+[ -f "$BOOTSTRAP_DIR/Brewfile" ] || abort "Missing Brewfile in $BOOTSTRAP_DIR"
 
 green_echo "INSTALLING ALL HOMEBREW PACKAGES"
-brew trust --formula asmvik/formulae/skhd
-brew trust --formula stripe/stripe-cli/stripe
 
 # mas can no longer sign in by itself, the App Store app has to do it
 if brew bundle check --verbose --file "$BOOTSTRAP_DIR/Brewfile" 2> /dev/null \
@@ -254,148 +257,24 @@ if brew bundle check --verbose --file "$BOOTSTRAP_DIR/Brewfile" 2> /dev/null \
     read -r -p "Press enter once you've signed in to the App Store... " _ < /dev/tty
 fi
 
-WACOM_IS_NEW=""
-if ! brew list --cask wacom-tablet &> /dev/null; then
-    WACOM_IS_NEW="yes"
-fi
-
 BUNDLE_FAILED=""
 if ! brew bundle --no-upgrade --file "$BOOTSTRAP_DIR/Brewfile"; then
     BUNDLE_FAILED="yes"
 fi
 brew cleanup
 
-# Pin Neovim so it doesn't randomly break
-brew pin neovim
-
-green_echo "SETTING UP XCODE"
-XCODE_DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-
-# A failed Brewfile entry shouldn't stop the rest of the bootstrap
-if [ -d "$XCODE_DEVELOPER_DIR" ]; then
-    sudo xcode-select --switch "$XCODE_DEVELOPER_DIR"
-    sudo xcodebuild -license accept
-    sudo xcodebuild -runFirstLaunch
-else
-    echo "Xcode is not installed, skipping"
-fi
-
 green_echo "SET PREFERENCES"
-"$BOOTSTRAP_DIR/preferences.sh"
+"$BOOTSTRAP_DIR/preferences.sh" "$BOOTSTRAP_DIR"
 
 green_echo "SETUP THE DOCK"
-cd "$BOOTSTRAP_DIR"
-./dock-setup.sh
-cd "$HOME"
+(cd "$BOOTSTRAP_DIR" && ./dock-setup.sh)
 
-green_echo "ASSIGN APPS TO DESKTOPS"
-cd "$BOOTSTRAP_DIR"
-./spaces-setup.sh
-cd "$HOME"
-
-green_echo "LINKING THE FIREFOX USERCHROME.CSS"
-"$BOOTSTRAP_DIR/firefox-setup.sh"
-
-green_echo "KEEPING FIGMAAGENT OUT OF THE LOGIN ITEMS"
-"$BOOTSTRAP_DIR/figma-setup.sh"
-
-green_echo "INSTALLING GITHUB REPOSITORIES"
-while read -r repo; do
-    if [ -d "$GIT_DIR/$repo" ]
-    then
-        echo "Refreshing the $repo repository"
-        cd "$GIT_DIR/$repo"
-        git pull
-        cd "$HOME"
-    else
-        echo "Cloning the entire $repo repository"
-        cd "$GIT_DIR"
-        git clone "git@github.com:$GITHUB_USERNAME/$repo"
-        cd $HOME
-    fi
-done < "$BOOTSTRAP_DIR/github-repos.txt"
-
-green_echo "INITIALIZING DROPBOX"
-DROPBOX_INFO="$HOME/.dropbox/info.json"
-
-# Signed in once Dropbox wrote its info file and the synced folders exist
-dropbox_ready() {
-    local path
-    [ -f "$DROPBOX_INFO" ] || return 1
-    while read -r path; do
-        [ -d "$path" ] || return 1
-    done < <(jq -r '.[].path' "$DROPBOX_INFO" 2> /dev/null)
-}
-
-if dropbox_ready; then
-    echo "All good"
-else
-    open -a Dropbox
-    echo "Waiting for the Dropbox sign-in (press enter to skip)"
-    until dropbox_ready; do
-        if read -r -t 5 _ < /dev/tty; then
-            echo "Skipping, Dropbox folders won't be linked"
-            break
-        fi
-    done
-fi
-
-green_echo "SETTING UP THE MAIL ACCOUNTS"
-MAIL_FAILED=""
-if ! "$BOOTSTRAP_DIR/mail-setup.sh"; then
-    MAIL_FAILED="yes"
-fi
-
-green_echo "DOWNLOADING AND INSTALLING DOTFILE CONFIGS"
-cd "$GIT_DIR/home"
-./install.sh
-cd "$HOME"
-
-green_echo "STARTING SKHD"
-SKHD_PLIST="$HOME/Library/LaunchAgents/com.koekeishiya.skhd.plist"
-
-# --restart-service only works on a loaded service, --start-service loads it
-skhd_start() {
-    if launchctl print "gui/$(id -u)/com.koekeishiya.skhd" &> /dev/null; then
-        skhd --restart-service
-    else
-        skhd --start-service
-    fi
-}
-
-[ -f "$SKHD_PLIST" ] || skhd --install-service
-skhd_start
-
-# skhd needs Accessibility access, which only the user can grant
-sleep 2
-if ! pgrep -x skhd &> /dev/null; then
-    echo "Allow skhd under Accessibility (use + and Cmd+Shift+G to add"
-    echo "$(readlink -f "$(command -v skhd)") if it's not listed)"
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-    read -r -p "Press enter once skhd is allowed... " _ < /dev/tty
-    skhd_start
-fi
-
-# The Wacom driver needs permissions only the user can grant, so ask once
-if [ -n "$WACOM_IS_NEW" ] && brew list --cask wacom-tablet &> /dev/null; then
-    green_echo "ALLOWING THE WACOM DRIVER"
-    echo "Allow the Wacom entries under Accessibility"
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-    read -r -p "Press enter once they're allowed... " _ < /dev/tty
-    echo "Allow the Wacom entries under Input Monitoring"
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
-    read -r -p "Press enter once they're allowed... " _ < /dev/tty
+if [ -n "$BUNDLE_FAILED" ]; then
+    echo "WARNING: Some Brewfile entries failed to install. See the errors above." >&2
+    printf 'Retry: brew bundle --no-upgrade --file "%s/Brewfile"\n' "$BOOTSTRAP_DIR" >&2
+    exit 1
 fi
 
 green_echo "ALL DONE"
-if [ -n "$BUNDLE_FAILED" ]; then
-    echo "WARNING: some Brewfile entries failed to install, see the output above," >&2
-    echo "then run: brew bundle --file $BOOTSTRAP_DIR/Brewfile" >&2
-fi
-if [ -n "$MAIL_FAILED" ]; then
-    echo "WARNING: the Mail accounts weren't set up, see the output above," >&2
-    echo "then run: $BOOTSTRAP_DIR/mail-setup.sh" >&2
-fi
-
-echo "Open a new terminal window to load the new PATH and dotfiles"
-echo "Restart the Mac to load the audio driver and the key remapping"
+echo "Open a new kitty window to use Fish and Starship."
+echo "Allow AeroSpace in Accessibility if prompted."

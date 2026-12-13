@@ -5,7 +5,7 @@ Automatically set up a new Mac from scratch.
 ## TL;DR Run the installer
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/mcslll/bootstrap/main/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/mcslll/bootstrap/mcslll/install.sh)"
 ```
 
 The installer asks for your password and temporarily enables passwordless sudo

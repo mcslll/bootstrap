@@ -244,7 +244,7 @@ echo "All good"
 green_echo "CHECK BOOTSTRAP REPOSITORY"
 mkdir -p "$GIT_DIR"
 if [ ! -d "$BOOTSTRAP_DIR" ]; then
-    git clone "git@github.com:$GITHUB_USERNAME/$BOOTSTRAP_REPO_NAME.git" "$BOOTSTRAP_DIR"
+    git clone --branch mcslll "git@github.com:$GITHUB_USERNAME/$BOOTSTRAP_REPO_NAME.git" "$BOOTSTRAP_DIR"
 fi
 [ -f "$BOOTSTRAP_DIR/Brewfile" ] || abort "Missing Brewfile in $BOOTSTRAP_DIR"
 

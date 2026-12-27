@@ -1,280 +1,104 @@
 #!/usr/bin/env bash
-
-# Prefer the local checkout. A standalone installer can clone the repository.
-
-# Settings
-GITHUB_USERNAME="mcslll"
-BOOTSTRAP_REPO_NAME="bootstrap"
-
-GIT_NAME="mcslll"
-GIT_EMAIL="114303595+mcslll@users.noreply.github.com"
-
-USE_SSH=1
-SSH_DIR="$HOME/.ssh"
-SSH_KEY_FILE="$SSH_DIR/id_ed25519"
-ALLOWED_SIGNERS_FILE="$SSH_DIR/allowed_signers"
-GH_KEY_SCOPES="admin:public_key,admin:ssh_signing_key"
-GIT_DIR="$HOME/git"
-BOOTSTRAP_DIR="$GIT_DIR/$BOOTSTRAP_REPO_NAME"
-if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [ -f "$SCRIPT_DIR/Brewfile" ]; then
-        BOOTSTRAP_DIR="$SCRIPT_DIR"
-    fi
-fi
-SUDOERS_FILE="/etc/sudoers.d/bootstrap-nopasswd"
-
 set -eu
 
-# Utils
-GREEN='\033[0;32m'
-NC='\033[0m' # No Color
-green_echo()(echo; echo -e "==> ${GREEN}$1${NC}")
+# The standalone command uses ~/git/bootstrap. A local checkout takes priority.
+repo="$HOME/git/bootstrap"
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+fi
 
-abort() {
-  printf "%s\n" "$@" >&2
-  exit 1
+usage="Usage: ./install.sh [--config-only] [--reset-config]"
+config_only=false
+reset=false
+for arg in "$@"; do
+    case "$arg" in
+        --config-only) config_only=true ;;
+        --reset-config) reset=true ;;
+        -h|--help) echo "$usage"; exit 0 ;;
+        *) echo "$usage" >&2; exit 1 ;;
+    esac
+done
+
+export PATH="$HOME/.local/bin:$PATH"
+if [ "$(uname -s)" = Darwin ]; then
+    export PATH="/opt/homebrew/bin:$PATH"
+fi
+
+if ! "$config_only"; then
+    case "$(uname -s)" in
+        Darwin)
+            if [ -f "$repo/macos/install.sh" ]; then
+                bash "$repo/macos/install.sh" "$repo"
+            else
+                # A new Mac may need command line tools before it can clone.
+                script="$(curl -fsSL https://raw.githubusercontent.com/mcslll/bootstrap/mcslll/macos/install.sh)"
+                /bin/bash -c "$script" bootstrap "$repo"
+            fi
+            ;;
+        Linux)
+            if [ ! -d "$repo" ]; then
+                git clone --branch mcslll https://github.com/mcslll/bootstrap.git "$repo"
+            fi
+            (source "$repo/linux/install.sh")
+            ;;
+        *) echo "Unsupported system" >&2; exit 1 ;;
+    esac
+fi
+
+# Generate all requested files before replacing any local configuration.
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$config/kitty" "$config/fish/themes"
+stage="$(mktemp -d "$config/.bootstrap.XXXXXX")"
+trap 'rm -r "$stage"' EXIT
+files=()
+
+prepare() {
+    local file="$1" dest="$config/$1"
+    shift
+    files+=("$file")
+    if [ -L "$dest" ]; then
+        if ! [[ "$dest" -ef "$repo/config/$file" || "$(readlink "$dest")" == "$repo/$file" ]]; then
+            echo "Keeping external symlink: $dest" >&2
+            if "$reset"; then exit 1; fi
+            return
+        fi
+    elif [ -e "$dest" ]; then
+        [ -f "$dest" ] || { echo "Expected a file: $dest" >&2; exit 1; }
+        "$reset" || return 0
+    fi
+    "$@" > "$stage/${file##*/}"
+    [ -s "$stage/${file##*/}" ] || { echo "Empty configuration: $file" >&2; exit 1; }
 }
 
-add_github_key() {
-    local key_type="$1" output
-    if output=$(gh ssh-key add "$SSH_KEY_FILE.pub" --title "$HOSTNAME" \
-        --type "$key_type" 2>&1); then
-        echo "Added the $key_type key"
-    elif echo "$output" | grep -qi 'already'; then
-        echo "The $key_type key is already registered"
+starship_theme() {
+    if starship preset --list | grep -qx catppuccin-powerline; then
+        starship preset catppuccin-powerline
     else
-        abort "$output"
+        # Ubuntu's Starship 1.22 lacks the preset and newer jj modules.
+        curl -fsSL https://raw.githubusercontent.com/starship/starship/v1.23.0/docs/public/presets/toml/catppuccin-powerline.toml
     fi
 }
 
-# Fail when not using bash
-if [ -z "${BASH_VERSION:-}" ]
-then
-  abort "Bash is required to run this script."
+fish_theme() (
+    # Older Fish versions read a single palette per theme.
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/catppuccin/fish/main/themes/catppuccin-mocha.theme |
+        awk '/^\[/ { dark = ($0 == "[dark]"); next } dark { print }'
+)
+
+prepare kitty/kitty.conf cat "$repo/config/kitty/kitty.conf"
+if [ "$(uname -s)" = Linux ]; then
+    prepare kitty/linux.conf cat "$repo/config/kitty/linux.conf"
 fi
-
-green_echo "STARTING MAC BOOTSTRAP SCRIPT"
-echo "This script will set up command line tools, ssh, git, install all Homebrew"
-echo "packages from the Brewfile, set up the Mac preferences and App preferences."
-
-CURRENT_HOSTNAME="$(scutil --get ComputerName 2> /dev/null || hostname -s)"
-read -r -p "Enter this Mac's hostname [$CURRENT_HOSTNAME]: " HOSTNAME < /dev/tty
-HOSTNAME="${HOSTNAME:-$CURRENT_HOSTNAME}"
-
-# Ask for the password upfront
-echo "Your password is required for some admin work"
-sudo -v
-
-CAFFEINATE_PID=""
-SUDO_KEEPALIVE_PID=""
-SUDOERS_INSTALLED=""
-
-install_passwordless_sudo() {
-    local tmp
-    tmp="$(mktemp)"
-    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$(id -un)" > "$tmp"
-
-    if ! visudo -c -q -f "$tmp"; then
-        rm -f "$tmp"
-        abort "Refusing to install an unparseable sudoers rule"
-    fi
-
-    SUDOERS_INSTALLED="yes"
-    sudo install -m 0440 -o root -g wheel "$tmp" "$SUDOERS_FILE"
-    rm -f "$tmp"
-}
-
-release_privileges() {
-    if [ -n "$SUDOERS_INSTALLED" ]; then
-        SUDOERS_INSTALLED=""
-        sudo -n rm -f "$SUDOERS_FILE" 2> /dev/null \
-            || echo "WARNING: please remove $SUDOERS_FILE by hand" >&2
-    fi
-    [ -n "$SUDO_KEEPALIVE_PID" ] && kill "$SUDO_KEEPALIVE_PID" 2> /dev/null || true
-    SUDO_KEEPALIVE_PID=""
-    return 0
-}
-trap 'release_privileges; if [ -n "$CAFFEINATE_PID" ]; then kill "$CAFFEINATE_PID" 2> /dev/null || true; fi' EXIT
-trap 'exit 1' INT TERM
-
-if [ -f "$SUDOERS_FILE" ]; then
-    echo "Replacing the rule an interrupted run left behind"
-fi
-install_passwordless_sudo
-
-sudo -k
-if ! sudo -n true 2> /dev/null; then
-    echo "WARNING: /etc/sudoers.d is not read, expect password prompts" >&2
-    sudo rm -f "$SUDOERS_FILE"
-    SUDOERS_INSTALLED=""
-    sudo -v
-fi
-
-# Stay awake the whole run
-caffeinate -dims -w "$$" &
-CAFFEINATE_PID=$!
-
-# Keep sudo privileges alive
-(
-    trap - EXIT INT TERM
-    set +e
-    while kill -0 "$$" 2> /dev/null; do
-        sudo -n -v 2> /dev/null
-        sleep 30
-    done
-) &
-SUDO_KEEPALIVE_PID=$!
-
-green_echo "INSTALL ALL AVAILABLE UPDATES"
-sudo softwareupdate -ia --verbose
-
-sudo scutil --set ComputerName "$HOSTNAME"
-sudo scutil --set HostName "$HOSTNAME"
-sudo scutil --set LocalHostName "$(echo "$HOSTNAME" \
-    | sed -e 's/[^A-Za-z0-9-]/-/g' -e 's/--*/-/g' -e 's/^-//' -e 's/-$//')"
-
-if [ "$USE_SSH" = "1" ]; then
-    sudo launchctl enable system/com.openssh.sshd
-    if ! sudo launchctl print system/com.openssh.sshd &> /dev/null; then
-        sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist
-    fi
-fi
-
-green_echo "CHECK HOMEBREW STATUS"
-if [ ! -x /opt/homebrew/bin/brew ]; then
-	echo "Installing Homebrew..."
-	NONINTERACTIVE=1 /bin/bash -c \
-        "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-else
-	echo "All good"
-fi
-eval "$(/opt/homebrew/bin/brew shellenv)"
-
-# Do not hold passwordless sudo while waiting for browser authorization.
-release_privileges
-
-green_echo "UPDATE HOMEBREW"
-brew update
-brew upgrade --yes
-
-green_echo "CHECK GITHUB CLI STATUS"
-if ! command -v gh &> /dev/null; then
-	echo "Installing the GitHub CLI..."
-	brew install gh
-else
-	echo "All good"
-fi
-
-mkdir -p "$SSH_DIR"
-chmod 700 "$SSH_DIR"
-
-green_echo "CHECKING SSH KEY PAIR"
-if [ ! -f "$SSH_KEY_FILE" ]; then
-    echo "Creating a new Ed25519 SSH key pair"
-    ssh-keygen -t ed25519 -f "$SSH_KEY_FILE" -q -N "" -C "$USER@$HOSTNAME"
-else
-    echo "All good"
-fi
-
-green_echo "CHECKING GITHUB CLI AUTHENTICATION"
-if ! gh auth status --hostname github.com &> /dev/null; then
-    # Ask for the key scopes up front so a fresh Mac needs only one login
-    echo "Logging in to GitHub"
-    gh auth login --hostname github.com --git-protocol ssh --web \
-        --skip-ssh-key --scopes "$GH_KEY_SCOPES"
-else
-    echo "All good"
-fi
-
-if [ "$(gh api user --jq .login)" != "$GITHUB_USERNAME" ]; then
-    abort "Switch GitHub CLI to $GITHUB_USERNAME before registering SSH keys."
-fi
-
-green_echo "CHECKING GITHUB SSH HOST KEYS"
-if ! ssh-keygen -F "github.com" -f "$SSH_DIR/known_hosts" &> /dev/null; then
-    echo "Adding GitHub's host keys to $SSH_DIR/known_hosts"
-    gh api meta --jq '.ssh_keys[]' \
-        | sed 's/^/github.com /' >> "$SSH_DIR/known_hosts"
-else
-    echo "All good"
-fi
-
-green_echo "CHECKING GITHUB SSH ACCESS"
-if ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$SSH_KEY_FILE" \
-    -T git@github.com 2>&1 | grep -Fq "Hi $GITHUB_USERNAME!"; then
-    echo "All good"
-else
-    echo "Registering this machine's public key with GitHub"
-
-    # Only needed when we were already logged in with the default scopes
-    if ! gh auth status --hostname github.com 2>&1 | grep -q "'admin:public_key'"
-    then
-        gh auth refresh --hostname github.com --scopes "$GH_KEY_SCOPES"
-    fi
-
-    add_github_key authentication
-    add_github_key signing
-
-    # Key management is a privilege escalation, keep it off the daily token
-    echo "Dropping the key-management scopes again"
-    gh auth refresh --hostname github.com --remove-scopes "$GH_KEY_SCOPES"
-
-    ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$SSH_KEY_FILE" \
-        -T git@github.com 2>&1 | grep -Fq "Hi $GITHUB_USERNAME!" \
-        || abort "SSH access to github.com is still not working."
-fi
-
-green_echo "CONFIGURING GIT SIGNING"
-if ! git config --global --get user.email > /dev/null; then
-    git config --global user.name "$GIT_NAME"
-    git config --global user.email "$GIT_EMAIL"
-fi
-git config --global gpg.format ssh
-git config --global user.signingkey "$SSH_KEY_FILE.pub"
-git config --global commit.gpgsign true
-git config --global gpg.ssh.allowedSignersFile "$ALLOWED_SIGNERS_FILE"
-
-SIGNER_LINE="$GIT_EMAIL namespaces=\"git\" $(cat "$SSH_KEY_FILE.pub")"
-if ! grep -qxF "$SIGNER_LINE" "$ALLOWED_SIGNERS_FILE" 2> /dev/null; then
-    echo "$SIGNER_LINE" >> "$ALLOWED_SIGNERS_FILE"
-fi
-echo "All good"
-
-green_echo "CHECK BOOTSTRAP REPOSITORY"
-mkdir -p "$GIT_DIR"
-if [ ! -d "$BOOTSTRAP_DIR" ]; then
-    git clone --branch mcslll "git@github.com:$GITHUB_USERNAME/$BOOTSTRAP_REPO_NAME.git" "$BOOTSTRAP_DIR"
-fi
-[ -f "$BOOTSTRAP_DIR/Brewfile" ] || abort "Missing Brewfile in $BOOTSTRAP_DIR"
-
-green_echo "INSTALLING ALL HOMEBREW PACKAGES"
-
-# mas can no longer sign in by itself, the App Store app has to do it
-if brew bundle check --verbose --file "$BOOTSTRAP_DIR/Brewfile" 2> /dev/null \
-    | grep -q '→ App '; then
-    open -a "App Store"
-    read -r -p "Press enter once you've signed in to the App Store... " _ < /dev/tty
-fi
-
-BUNDLE_FAILED=""
-if ! brew bundle --no-upgrade --file "$BOOTSTRAP_DIR/Brewfile"; then
-    BUNDLE_FAILED="yes"
-fi
-brew cleanup
-
-green_echo "SET PREFERENCES"
-"$BOOTSTRAP_DIR/preferences.sh" "$BOOTSTRAP_DIR"
-
-green_echo "SETUP THE DOCK"
-(cd "$BOOTSTRAP_DIR" && ./dock-setup.sh)
-
-if [ -n "$BUNDLE_FAILED" ]; then
-    echo "WARNING: Some Brewfile entries failed to install. See the errors above." >&2
-    printf 'Retry: brew bundle --no-upgrade --file "%s/Brewfile"\n' "$BOOTSTRAP_DIR" >&2
-    exit 1
-fi
-
-green_echo "ALL DONE"
+prepare fish/config.fish cat "$repo/config/fish/config.fish"
+prepare kitty/current-theme.conf kitten themes --dump-theme Catppuccin-Mocha
+prepare fish/themes/catppuccin-mocha.theme fish_theme
+prepare starship.toml starship_theme
+for file in "${files[@]}"; do
+    src="$stage/${file##*/}"
+    dest="$config/$file"
+    [ -f "$src" ] || continue
+    if [ ! -L "$dest" ] && cmp -s "$src" "$dest"; then continue; fi
+    mv -f "$src" "$dest"
+done
 echo "Open a new kitty window to use Fish and Starship."
-echo "Allow AeroSpace in Accessibility if prompted."

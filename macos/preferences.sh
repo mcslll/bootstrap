@@ -2,9 +2,6 @@
 
 # Set up preferences
 
-GIT_DIR="$HOME/git"
-BOOTSTRAP_REPO_NAME="bootstrap"
-
 # MAC PREFERENCES
 
 # Disable the Character Accent Menu and Enable Key Repeat
@@ -172,33 +169,6 @@ if [ -f "$template" ] && [ ! -e "$HOME/.aerospace.toml" ] && [ ! -e "$aero" ] &&
     mkdir -p "$(dirname "$aero")"
     sed 's/^start-at-login = false$/start-at-login = true/' "$template" > "$aero"
 fi
-
-# Restore terminal settings on a fresh machine. Never replace local edits.
-base="${1:-$GIT_DIR/$BOOTSTRAP_REPO_NAME}"
-for config in kitty/kitty.conf fish/config.fish; do
-    dest="$HOME/.config/$config"
-    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-        mkdir -p "$(dirname "$dest")"
-        cp "$base/$config" "$dest"
-    fi
-done
-
-# Generate presets without changing kitty.conf or leaving partial downloads.
-generate_theme() {
-    local dest="$HOME/.config/$1" tmp
-    shift
-    if [ -e "$dest" ] || [ -L "$dest" ]; then return 0; fi
-    tmp="$(mktemp "$dest.XXXXXX")" || return 1
-    if "$@" > "$tmp" && [ -s "$tmp" ]; then
-        mv -n "$tmp" "$dest"
-    else
-        rm "$tmp"
-        echo "Could not generate $dest. Check installed tools and connectivity, then rerun preferences.sh." >&2
-    fi
-}
-generate_theme starship.toml starship preset catppuccin-powerline
-generate_theme kitty/current-theme.conf kitten themes --dump-theme Catppuccin-Mocha
-
 
 # APPLY
 
